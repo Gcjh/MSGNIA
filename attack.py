@@ -1,194 +1,435 @@
-# coding: utf-8
-import torch
-import torch.utils.data as Data
-from torch.utils.tensorboard import SummaryWriter
-import os
-import shutil
-from datetime import datetime
-from tqdm import tqdm
-from utils import *
-from model.atkgen import ConvexNavigator
-from evalutaion import evaluate_attack_success
-import gc
+from __future__ import annotations
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+from pathlib import Path
+import random
 import time
+from types import SimpleNamespace
+import numpy as np
+import torch
+import torch.nn.functional as F
+from msgnia import GraphVAE, MSGNIA
+from anchor_extraction import build_anchor_bank
+from model.atkgen import cross_mode_references, direction_distance_loss
+from msgnia.objective_guided import ObjectiveGuidedMSGNIA
+from msgnia.pipeline import encode_clean_graph, train_vgae
+from camouflage_space import exact_radii, fit_geometry, nearest_rows, neighbor_means
+from utils import seed_setup
 
-class AdaptiveLagrangianWeight:
-    def __init__(self, epsilon, lr_lambda=0.005, initial_lambda=0.01, device='cpu'):
+CACHE_ROOT = Path('./checkpoints/representation_cache')
+DEFAULT_CONFIG = {'hidden_dim': 128, 'latent_dim': 32, 'vgae_epochs': 100, 'vgae_lr': 0.001, 'vgae_weight_decay': 0.0005, 'geometry_neighbors': 20, 'curvature_quantile': 0.95, 'center_anchors': 100, 'boundary_anchors': 100, 'preimage_mode': 'objective_joint', 'preimage_contrast_weight': 0.3, 'preimage_objective_weight': 0.5, 'preimage_angular_weight': 1.0, 'preimage_typicality_quantile': 0.0, 'preimage_diversity_topk': 1, 'preimage_target_blend_weight': 0.0, 'alpha': 1.0, 'beta': 1.0, 'temperature': 1.0, 'attention_temperature': 0.5, 'refinement_mode': 'objective_guided'}
 
-        self.epsilon = epsilon
-        self.lr_lambda = lr_lambda
-        self.lambd = torch.tensor(initial_lambda, device=device, requires_grad=False)
+def configure_args(base, config: dict, method_seed: int):
+    args = SimpleNamespace(**vars(base))
+    for key, value in config.items():
+        setattr(args, key, value)
+    args.seed = int(method_seed)
+    return args
 
-    def update(self, current_constraint_val):
-        """
-        current_constraint_val: 通常是 batch 中 z_inj 的平均模长
-        """
-        constraint_violation = current_constraint_val.detach() - self.epsilon
-        
-        self.lambd += self.lr_lambda * constraint_violation
-        
-        self.lambd = torch.clamp(self.lambd, min=1e-4, max=100.0)
-        
-        return self.lambd.item() 
 
-def calculate_intrinsic_epsilon(h_mu, train_mask):
-    z_train = h_mu[train_mask] # [N_train, latent_dim]
-    
-    norms = torch.norm(z_train, p=2, dim=-1)
-    
-    avg_norm = norms.mean().item()
-    std_norm = norms.std().item()
-    
-    epsilon = avg_norm
-    
-    print(f"--- Manifold Geometry Analysis ---")
-    print(f"Latent Space Mean Radius: {avg_norm:.4f}")
-    print(f"Latent Space Std: {std_norm:.4f}")
-    print(f"Setting Adaptive Epsilon to: {epsilon:.4f}")
-    
-    return epsilon
+@dataclass
+class SeedBase:
+    z: torch.Tensor
+    mean_z: torch.Tensor
+    mean_x: torch.Tensor
+    vgae_history: list[dict]
+    cache_key: str
 
-def log_loss(total, convex, mse, l1, mag, writer, epoch):
-    writer.add_scalar('Loss/Total', total, epoch)
-    writer.add_scalar('Loss/convex', convex, epoch)
-    writer.add_scalar('Loss/mse', mse, epoch)
-    writer.add_scalar('Loss/l1', l1, epoch)
-    writer.add_scalar('Loss/mag', mag, epoch)
-    writer.add_scalars('Loss/Combined', {
-        'total': total,
-        'convex': convex,
-        'mse': mse,
-        'l1': l1,
-        'mag': mag,
-    }, epoch)
 
-def log_model_parameters(model, writer, epoch):
-    for name, param in model.named_parameters():
-        writer.add_histogram(name, param.data.cpu().numpy(), epoch)
+def prepare_seed_base(context, method_seed: int, config: dict | None = None) -> SeedBase:
+    effective = {**DEFAULT_CONFIG, **(config or {})}
+    representation_config = {
+        key: effective[key]
+        for key in (
+            "hidden_dim",
+            "latent_dim",
+            "vgae_epochs",
+            "vgae_lr",
+            "vgae_weight_decay",
+        )
+    }
+    encoded = json.dumps(representation_config, sort_keys=True).encode("utf-8")
+    cache_key = hashlib.sha256(encoded).hexdigest()[:16]
+    cache = (
+        CACHE_ROOT
+        / context.dataset
+        / f"seed_{method_seed}"
+        / f"base_{cache_key}.pt"
+    )
+    if cache.exists():
+        saved = torch.load(cache, map_location=context.device, weights_only=False)
+        return SeedBase(
+            z=saved["z"].to(context.device),
+            mean_z=saved["mean_z"].to(context.device),
+            mean_x=saved["mean_x"].to(context.device),
+            vgae_history=saved["vgae_history"],
+            cache_key=cache_key,
+        )
+    args = configure_args(context.args, effective, method_seed)
+    seed_setup(method_seed)
+    np.random.seed(method_seed)
+    random.seed(method_seed)
+    vgae = GraphVAE(context.data.x.size(1), args.hidden_dim, args.latent_dim).to(context.device)
+    history = train_vgae(
+        vgae,
+        context.data.x,
+        context.data.train_edge_index,
+        context.data.idx_train,
+        args.vgae_epochs,
+        args.vgae_lr,
+        args.vgae_weight_decay,
+    )
+    z = encode_clean_graph(vgae, context.data.x, context.data.edge_index).detach()
+    mean_z, mean_x = neighbor_means(z, context.data.x, context.data.edge_index)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "z": z.cpu(),
+            "mean_z": mean_z.cpu(),
+            "mean_x": mean_x.cpu(),
+            "vgae_history": history,
+            "method_seed": method_seed,
+            "fixed_split_seed": 0,
+            "representation_config": representation_config,
+            "cache_key": cache_key,
+        },
+        cache,
+    )
+    return SeedBase(
+        z=z,
+        mean_z=mean_z,
+        mean_x=mean_x,
+        vgae_history=history,
+        cache_key=cache_key,
+    )
 
-def target_attack_baseline(data, device, args, camouflage_model, global_centroids, edge_budge=1, node_budge=1):
-    epochs = args.aepochs
-    batch_size = args.batch_size
-    x = data.x.clone().to(device)
-    train_idx = data.idx_train
-    train_y = data.y[data.idx_train]
-    train_edge_index = data.train_edge_index.clone().to(device)
 
-    train_dataset = Data.TensorDataset(train_idx.cpu(), train_y.cpu())
-    train_loader = Data.DataLoader(dataset=train_dataset, batch_size=batch_size, num_workers=8, shuffle=True)
+@dataclass
+class GeometryBundle:
+    anchors: object
+    neighbor_anchor: torch.Tensor
+    tau: torch.Tensor
+    diameter: torch.Tensor
+    geometric: torch.Tensor
+    geometry_metadata: dict
 
-    camouflage_model.eval()
-    with torch.no_grad():
-        h_all = camouflage_model.encode(x, data.train_adj.to_sparse_csr())[0]
-        h_train = h_all[data.idx_train]
 
-    navigator = ConvexNavigator(input_dim=args.latent_dim, num_global_anchors=global_centroids.size(0), hidden_dim=512).to(device)
-    optimizer = torch.optim.Adam(navigator.parameters(), lr=args.alr, weight_decay=args.awd)
+def prepare_geometry_bundle(
+    context,
+    base: SeedBase,
+    args,
+    knn_batch_size: int,
+    memory_cache: dict,
+) -> GeometryBundle:
+    key = (
+        base.cache_key,
+        int(args.geometry_neighbors),
+        float(args.curvature_quantile),
+        int(args.center_anchors),
+        int(args.boundary_anchors),
+    )
+    if key in memory_cache:
+        return memory_cache[key]
+    geometry, connectivity = fit_geometry(
+        base.z, args.geometry_neighbors, args.curvature_quantile, knn_batch_size
+    )
+    neighbor_anchor = nearest_rows(base.mean_z, base.z, knn_batch_size)
+    anchors = build_anchor_bank(
+        base.z, args.center_anchors, args.boundary_anchors, args.seed
+    )
+    tau, diameter, geometric, certified = exact_radii(
+        geometry, anchors, neighbor_anchor
+    )
+    bundle = GeometryBundle(
+        anchors=anchors,
+        neighbor_anchor=neighbor_anchor,
+        tau=tau,
+        diameter=diameter,
+        geometric=geometric,
+        geometry_metadata={
+            "curvature": geometry.curvature,
+            "curvature_max": geometry.curvature_max,
+            "radius_certified_count": certified,
+            "geometry_initial_components": connectivity["initial_components"],
+        },
+    )
+    memory_cache[key] = bundle
+    return bundle
 
-    ### tensorboard    
-    log_dir = "./logs/"
-    if not os.path.exists(log_dir):
-        os.makedirs(log_dir)
-    log_path = os.path.join(log_dir, f"attack_experiment")
-    #if os.path.exists(log_path):
-    #    shutil.rmtree(log_path)
-    #writer = SummaryWriter(log_dir=log_path)
-    now = datetime.now()
-    now = now.strftime("%Y-%m-%d-%H-%M-%S")
 
-    with open(f'output_{now}.txt', 'a', encoding='utf-8') as f:
-        f.write(f"{args}\n")
-
-    best_mcr = 0.0
-    base_dir = "./checkpoints/navigation/"
-    if not os.path.exists(base_dir):
-        os.makedirs(base_dir)
-
-    alpha = args.alpha
-    beta = args.beta
-    patience = 10
-    wait = 0
-    best_loss = float('inf')
-    for epoch in (range(epochs)):
-        navigator.train()
-        total_loss_epoch = 0.0
-        convex_loss_epoch = 0.0
-        mse_loss_epoch = 0.0
-        l1_loss_epoch = 0.0
-        count = 0
-        for batch in train_loader:
-            optimizer.zero_grad()
-            batch_idx, _ = batch
-            h_target = h_all[batch_idx]
-            local_anchors = navigator.get_local_anchors(h_all, batch_idx, data.train_edge_index)
-            z_inj, centroids = navigator(h_target, global_centroids, local_anchors)
-            '''if count == 0:
-                print(z_base)'''
-            with torch.no_grad():
-                dists = torch.norm(h_target.unsqueeze(1) - global_centroids.unsqueeze(0), p=2, dim=-1) # [B, K]
-                target_idx = torch.argmax(dists, dim=-1) # [B]
-                c_target = global_centroids[target_idx] # [B, D]
-            x_inj = camouflage_model.decoder(z_inj)
-            x_anchor = camouflage_model.decoder(c_target)
-            loss_mag = F.relu(1.0 - torch.norm(x_inj, p=2, dim=-1)).mean()
-            loss_l1 = F.mse_loss(x_inj, data.x[batch_idx]) * 100
-            loss_mse = F.mse_loss(z_inj, h_target)
-            loss_convex = navigator.compute_logistic_contrastive_loss(z_inj, h_target, centroids)
-
-            loss = alpha*loss_convex - beta*loss_mse
+def train_attacker(attacker, z, bundle: GeometryBundle, args) -> list[dict]:
+    optimizer = torch.optim.Adam(
+        attacker.parameters(), lr=args.attack_lr, weight_decay=args.attack_weight_decay
+    )
+    global_anchors = bundle.anchors.global_anchors
+    generator = torch.Generator(device="cpu").manual_seed(args.seed)
+    history = []
+    for epoch in range(args.attack_epochs):
+        attacker.train()
+        order = torch.randperm(z.size(0), generator=generator)
+        running = 0.0
+        batches = 0
+        for start in range(0, order.numel(), args.batch_size):
+            index = order[start : start + args.batch_size].to(z.device)
+            anchors = torch.cat(
+                (
+                    global_anchors.unsqueeze(0).expand(index.numel(), -1, -1),
+                    z[index].unsqueeze(1),
+                    z[bundle.neighbor_anchor[index]].unsqueeze(1),
+                ),
+                dim=1,
+            )
+            optimizer.zero_grad(set_to_none=True)
+            output = attacker(z[index], anchors, bundle.tau[index])
+            loss, _ = direction_distance_loss(
+                output.refined,
+                z[index],
+                bundle.anchors.center,
+                args.alpha,
+                args.beta,
+                args.temperature,
+            )
             loss.backward()
             optimizer.step()
-            total_loss_epoch += loss.item()
-            convex_loss_epoch += loss_convex.item()
-            mse_loss_epoch += loss_mse.item()
-            l1_loss_epoch += loss_l1.item()
-            count += 1
+            running += float(loss.detach())
+            batches += 1
+        history.append({"epoch": epoch + 1, "loss": running / max(1, batches)})
+    attacker.eval()
+    return history
 
-        total_loss_epoch /= count
-        convex_loss_epoch /= count
-        mse_loss_epoch /= count
-        l1_loss_epoch /= count
-        #log_model_parameters(navigator, writer, epoch)
-        #total_loss_epoch /= len(train_idx)
-        #log_loss(total=total_loss_epoch, convex=convex_loss_epoch, mse=mse_loss_epoch, l1=l1_loss_epoch, mag=loss_mag, writer=writer, epoch=epoch+1)
 
-        if (epoch+1) % 1 == 0:
-            print(f"Epoch {epoch}: Loss = {total_loss_epoch:.8f}")
-            if total_loss_epoch < best_loss:
-                best_loss = total_loss_epoch
-                wait = 0
+@torch.no_grad()
+def generate_features(
+    data,
+    targets: torch.Tensor,
+    base: SeedBase,
+    attacker,
+    bundle: GeometryBundle,
+    args,
+    batch_size: int,
+) -> dict[str, torch.Tensor]:
+    targets = targets.detach().cpu().long()
+    candidate_indices = data.idx_train
+    typicality_quantile = float(getattr(args, "preimage_typicality_quantile", 0.0))
+    if typicality_quantile > 0.0:
+        if not 0.0 < typicality_quantile < 0.5:
+            raise ValueError("preimage_typicality_quantile must be in [0, 0.5)")
+        candidate_x_all = data.x[candidate_indices]
+        candidate_l2 = candidate_x_all.norm(dim=1)
+        candidate_density = candidate_x_all.ne(0).float().mean(dim=1)
+        typical = (
+            (candidate_l2 >= torch.quantile(candidate_l2, typicality_quantile))
+            & (candidate_l2 <= torch.quantile(candidate_l2, 1.0 - typicality_quantile))
+            & (candidate_density >= torch.quantile(candidate_density, typicality_quantile))
+            & (candidate_density <= torch.quantile(candidate_density, 1.0 - typicality_quantile))
+        )
+        candidate_indices = candidate_indices[typical]
+        if candidate_indices.numel() < 2:
+            raise ValueError("typicality constraint left fewer than two preimages")
+    candidate_z = base.z[candidate_indices]
+    feature_origin = data.x.mean(0, keepdim=True)
+    candidate_direction = F.normalize(data.x[candidate_indices] - feature_origin, dim=1)
+    gate_size = None
+    if args.preimage_mode == "legacy_gate":
+        gate_size = min(
+            candidate_indices.numel(),
+            max(
+                args.preimage_minimum_gate_size,
+                int(math.ceil(args.preimage_gate_fraction * candidate_indices.numel())),
+            ),
+        )
+    features, sources, scores, refined_rows = [], [], [], []
+    for start in range(0, targets.numel(), batch_size):
+        stop = min(targets.numel(), start + batch_size)
+        index = targets[start:stop].to(base.z.device)
+        anchors = torch.cat(
+            (
+                bundle.anchors.global_anchors.unsqueeze(0).expand(index.numel(), -1, -1),
+                base.z[index].unsqueeze(1),
+                base.z[bundle.neighbor_anchor[index]].unsqueeze(1),
+            ),
+            dim=1,
+        )
+        output = attacker(base.z[index], anchors, bundle.tau[index])
+        query_direction = F.normalize(base.mean_x[index] - feature_origin, dim=1)
+        cosine = query_direction @ candidate_direction.t()
+        angular = 1.0 - cosine
+        candidate_x = data.x[candidate_indices]
+        query_x = base.mean_x[index]
+        euclidean_sq = (
+            query_x.square().sum(1, keepdim=True)
+            + candidate_x.square().sum(1).unsqueeze(0)
+            - 2.0 * query_x @ candidate_x.t()
+        ).clamp_min(0.0)
+        euclidean = euclidean_sq.sqrt()
+
+        def normalized_rows(values):
+            low = values.min(1, keepdim=True).values
+            high = values.max(1, keepdim=True).values
+            return (values - low) / (high - low).clamp_min(1e-12)
+
+        angular_weight = float(args.preimage_angular_weight)
+        contrast_value = (
+            (1.0 - angular_weight) * normalized_rows(euclidean)
+            + angular_weight * normalized_rows(angular)
+        )
+        if args.preimage_mode == "legacy_gate":
+            gate = contrast_value.topk(gate_size, largest=True, sorted=False).indices
+            gated_z = candidate_z[gate]
+            distance = (gated_z - output.refined.unsqueeze(1)).square().sum(2)
+            chosen_local = distance.argmin(1)
+            chosen = gate[
+                torch.arange(index.numel(), device=base.z.device), chosen_local
+            ]
+        elif args.preimage_mode in ("joint_rank", "objective_joint"):
+            distance = (
+                candidate_z.unsqueeze(0) - output.refined.unsqueeze(1)
+            ).square().sum(2)
+            contrast_order = contrast_value.argsort(dim=1)
+            fidelity_order = (-distance).argsort(dim=1)
+            ordinal = torch.arange(
+                candidate_indices.numel(), device=base.z.device
+            ).expand_as(contrast_order)
+            contrast_rank = torch.empty_like(contrast_order)
+            fidelity_rank = torch.empty_like(fidelity_order)
+            contrast_rank.scatter_(1, contrast_order, ordinal)
+            fidelity_rank.scatter_(1, fidelity_order, ordinal)
+            denominator = max(1, candidate_indices.numel() - 1)
+            contrast_score = contrast_rank.float() / denominator
+            fidelity_score = fidelity_rank.float() / denominator
+            contrast_weight = float(args.preimage_contrast_weight)
+            if args.preimage_mode == "joint_rank":
+                joint_score = (
+                    contrast_weight * contrast_score
+                    + (1.0 - contrast_weight) * fidelity_score
+                )
             else:
-                wait += 1
-                if wait >= patience:
-                    print("Early stopping triggered.")
-                    break
-        if (epoch+1) % 10 == 0:
-            target_test_nodes = data.idx_val[100:200]
-            test_asr, test_mcr = evaluate_attack_success(navigator, camouflage_model, data, target_test_nodes, global_centroids ,device, args, victim='gcn')
-            #writer.add_scalar('Test ASR/ATK_Epoch', test_asr, epoch)
-            #writer.add_scalar('Test MCR/ATK_Epoch', test_mcr, epoch)
-            with open(f'output_{now}.txt', 'a', encoding='utf-8') as f:
-                f.write(f"Epoch {epoch}: Val ASR = {test_asr * 100:.2f}%, Val MCR = {test_mcr * 100:.2f}%\n")
-            #print(f"Epoch {epoch}: Test ASR = {test_asr * 100:.2f}%, Test MCR = {test_mcr * 100:.2f}%")
-            if test_mcr > best_mcr:
-                best_mcr = test_mcr
-                save_path = f"{args.dataset}_{alpha}_{beta}_best_navigation.pth"
-                torch.save(navigator.state_dict(), base_dir+save_path)
-                print(f"**New best MCR: {best_mcr * 100:.2f}%, model saved.**")
-                with open(f'output_{now}.txt', 'a', encoding='utf-8') as f:
-                    f.write(f"**New best MCR: {best_mcr * 100:.2f}%, model saved.**\n")
-    #writer.close()
-    save_path = f"{args.dataset}_{alpha}_{beta}_best_navigation.pth"
-    navigator.load_state_dict(torch.load(base_dir+save_path))
-    navigator.eval()
-    if args.dataset == 'Flickr' :
-        target_test_nodes = data.idx_test[:200]
-    else:
-        target_test_nodes = data.idx_test
-    test_asr, test_mcr, cam = evaluate_attack_success(navigator, camouflage_model, data, target_test_nodes, global_centroids ,device, args, victim='gcn',mode='test')
-    print(f"Test ASR = {test_asr * 100:.2f}%, Test MCR = {test_mcr * 100:.2f}%, Test Camouflage Rate = {(1-cam) * 100:.2f}%")
-    with open(f'output_{now}.txt', 'a', encoding='utf-8') as f:
-        f.write(f"Test ASR = {test_asr * 100:.2f}%, Test MCR = {test_mcr * 100:.2f}%, Test Camouflage Rate = {(1-cam) * 100:.2f}%\n")
-    
+                objective_weight = float(args.preimage_objective_weight)
+                fidelity_weight = 1.0 - contrast_weight - objective_weight
+                if min(contrast_weight, objective_weight, fidelity_weight) < 0:
+                    raise ValueError(
+                        "preimage weights must be non-negative and sum to at most one"
+                    )
+                direction, midpoint = cross_mode_references(
+                    base.z[index], bundle.anchors.center
+                )
+                projection = (
+                    (candidate_z.unsqueeze(0) - midpoint.unsqueeze(1))
+                    * direction.unsqueeze(1)
+                ).sum(2)
+                direction_utility = -F.softplus(-args.temperature * projection)
+                target_distance = (
+                    candidate_z.unsqueeze(0) - base.z[index].unsqueeze(1)
+                ).square().sum(2)
 
-####tensorboard --logdir=logs
+                direction_score = normalized_rows(direction_utility)
+                distance_score = normalized_rows(target_distance)
+                if float(args.alpha) <= 0 and float(args.beta) <= 0:
+                    raise ValueError("alpha and beta cannot both be zero")
+                # alpha,beta are independently searched in [0,1].  Dividing by
+                # their sum would collapse every common rescaling (e.g. 0.1/0.1
+                # and 1/1) to the same score.  The fixed maximum coefficient sum
+                # keeps the score bounded while preserving absolute magnitudes.
+                objective_score = (
+                    float(args.alpha) * direction_score
+                    + float(args.beta) * distance_score
+                ) / 2.0
+                joint_score = (
+                    contrast_weight * contrast_score
+                    + fidelity_weight * fidelity_score
+                    + objective_weight * objective_score
+                )
+            diversity_topk = max(1, int(getattr(args, "preimage_diversity_topk", 1)))
+            diversity_topk = min(diversity_topk, candidate_indices.numel())
+            if diversity_topk == 1:
+                chosen = joint_score.argmax(1)
+            else:
+                top = joint_score.topk(
+                    diversity_topk, dim=1, largest=True, sorted=True
+                ).indices
+                offsets = (
+                    index * 104729 + int(args.seed) * 13007
+                ).remainder(diversity_topk)
+                chosen = top[
+                    torch.arange(index.numel(), device=base.z.device), offsets
+                ]
+        else:
+            raise ValueError(f"unknown preimage mode: {args.preimage_mode}")
+        source = candidate_indices[chosen]
+        contrast = contrast_value[
+            torch.arange(index.numel(), device=base.z.device), chosen
+        ]
+        selected_features = data.x[source]
+        blend_weight = float(getattr(args, "preimage_target_blend_weight", 0.0))
+        if blend_weight:
+            if not 0.0 <= blend_weight <= 1.0:
+                raise ValueError("preimage_target_blend_weight must be in [0,1]")
+            nearest_source = candidate_indices[euclidean.argmin(1)]
+            selected_features = (
+                (1.0 - blend_weight) * selected_features
+                + blend_weight * data.x[nearest_source]
+            )
+        features.append(selected_features.cpu())
+        sources.append(source.cpu())
+        scores.append(contrast.cpu())
+        refined_rows.append(output.refined.cpu())
+    return {
+        "target_nodes": targets,
+        "features": torch.cat(features),
+        "attachments": targets.reshape(-1, 1),
+        "feature_source": torch.cat(sources),
+        "feature_score": torch.cat(scores),
+        "refined": torch.cat(refined_rows),
+        "tau": bundle.tau[targets.to(base.z.device)].cpu(),
+    }
+
+
+def train_and_generate(
+    context,
+    targets: torch.Tensor,
+    config: dict,
+    method_seed: int,
+    cli,
+    base: SeedBase | None = None,
+    geometry_cache: dict | None = None,
+):
+    started = time.perf_counter()
+    base = base or prepare_seed_base(context, method_seed, config)
+    args = configure_args(context.args, config, method_seed)
+    geometry_cache = geometry_cache if geometry_cache is not None else {}
+    bundle = prepare_geometry_bundle(
+        context, base, args, cli.knn_batch_size, geometry_cache
+    )
+    seed_setup(method_seed)
+    np.random.seed(method_seed)
+    random.seed(method_seed)
+    if args.refinement_mode == "objective_guided":
+        attacker = ObjectiveGuidedMSGNIA(
+            bundle.anchors.center,
+            alpha=args.alpha,
+            beta=args.beta,
+            direction_temperature=args.temperature,
+            attention_temperature=args.attention_temperature,
+        ).to(context.device)
+        history = []
+    elif args.refinement_mode == "learned_mlp":
+        attacker = MSGNIA(args.latent_dim, args.hidden_dim).to(context.device)
+        history = train_attacker(attacker, base.z, bundle, args)
+    else:
+        raise ValueError(f"unknown refinement mode: {args.refinement_mode}")
+    records = generate_features(
+        context.data,
+        targets,
+        base,
+        attacker,
+        bundle,
+        args,
+        cli.generation_batch_size,
+    )
+    return records, {
+        "attack_history": history,
+        "geometry": bundle.geometry_metadata,
+        "elapsed_seconds": time.perf_counter() - started,
+    }

@@ -1,94 +1,157 @@
-import torch
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+
 import numpy as np
+import torch
+from torch import Tensor
 from sklearn.cluster import KMeans
-import matplotlib.pyplot as plt
-from sklearn.manifold import TSNE
-from scipy.spatial import ConvexHull
+import torch.nn.functional as F
 
-def farthest_point_sampling(tensor, n_points, init_idx=0):
-    device = tensor.device
-    num_samples = tensor.shape[0]
 
-    centroids_idx = torch.zeros(n_points, dtype=torch.long, device=device)
+@dataclass(frozen=True)
+class AnchorBank:
+    center: Tensor
+    boundary: Tensor
+    center_indices: Tensor
+    boundary_indices: Tensor
 
-    distance = torch.ones(num_samples, device=device) * 1e10
+    @property
+    def global_anchors(self) -> Tensor:
+        return torch.cat((self.center, self.boundary), dim=0)
 
-    feature_center = tensor.mean(dim=0, keepdim=True)
-    
-    dist_to_center = torch.sum((tensor - feature_center) ** 2, dim=-1)
-    
+    @property
+    def global_indices(self) -> Tensor:
+        return torch.cat((self.center_indices, self.boundary_indices), dim=0)
 
-    init_idx = torch.argmin(dist_to_center).item()
-    farthest = init_idx
-    
-    for i in range(n_points+1):
-        if i > 0:
-            centroids_idx[i-1] = farthest
-        centroid = tensor[farthest, :].view(1, -1)
-
-        dist = torch.sum((tensor - centroid) ** 2, -1)
-
-        mask = dist < distance
-        distance[mask] = dist[mask]
-        
-        farthest = torch.max(distance, -1)[1]
-        
-    return centroids_idx
 
 @torch.no_grad()
-def get_manifold_anchors(encoder, data, k_dense=20, k_edge=10, device='cuda', vis=False):
-    encoder.eval()
-    h_all, _ = encoder.encode(data.x.to(device), data.train_adj.to_sparse_csr().to(device))
+def farthest_point_indices(z: Tensor, count: int) -> Tensor:
+    """FPS over observed benign representations; every returned anchor is a sample."""
+    if count < 1 or count > z.size(0):
+        raise ValueError(f"boundary anchor count must be in [1, {z.size(0)}]")
+    selected = torch.empty(count, dtype=torch.long, device=z.device)
+    center = z.mean(dim=0, keepdim=True)
+    current = torch.argmin(torch.cdist(z, center).squeeze(1))
+    min_dist = torch.full((z.size(0),), torch.inf, device=z.device)
+    for i in range(count):
+        selected[i] = current
+        distance = (z - z[current]).square().sum(dim=1)
+        min_dist = torch.minimum(min_dist, distance)
+        min_dist[selected[: i + 1]] = -1.0
+        current = torch.argmax(min_dist)
+    return selected
 
-    print(f"Extracting {k_dense} dense central points...")
-    h_np = h_all[data.idx_train.cpu().numpy()].cpu().numpy()
-    kmeans = KMeans(n_init=10, n_clusters=k_dense, random_state=42)
-    kmeans.fit(h_np)
-    dense_centroids = torch.tensor(kmeans.cluster_centers_, device=device)
-    
-    print(f"Extracting {k_edge} FPS points...")
-    edge_indices = farthest_point_sampling(h_all, k_edge)
-    edge_centroids = h_all[edge_indices]
 
-    global_centroids = torch.cat([dense_centroids, edge_centroids], dim=0)
-    print(f"Anchor Extraction Completed: {global_centroids.size(0)} (Dense: {k_dense}, Edge: {k_edge})")
-    
-    if vis == True:
-        print("t-SNE Visualization...")
-        tsne = TSNE(n_components=2, random_state=42)
-        combined_data = np.vstack([h_np, dense_centroids.cpu().numpy(), edge_centroids.cpu().numpy()])
-        combined_2d = tsne.fit_transform(combined_data)
+@torch.no_grad()
+def build_anchor_bank(z: Tensor, center_count: int, boundary_count: int, seed: int = 0) -> AnchorBank:
+    """Paper Eqs. 5-6: K-Means followed by nearest observed medoids, plus FPS."""
+    if center_count < 1 or center_count > z.size(0):
+        raise ValueError(f"center anchor count must be in [1, {z.size(0)}]")
+    z_cpu = z.detach().float().cpu().numpy()
+    kmeans = KMeans(n_clusters=center_count, n_init=10, random_state=seed).fit(z_cpu)
+    medoid_indices: list[int] = []
+    for cluster_id, centroid in enumerate(kmeans.cluster_centers_):
+        members = np.flatnonzero(kmeans.labels_ == cluster_id)
+        distances = np.square(z_cpu[members] - centroid).sum(axis=1)
+        medoid_indices.append(int(members[int(distances.argmin())]))
+    center_idx = torch.tensor(medoid_indices, dtype=torch.long, device=z.device)
+    boundary_idx = farthest_point_indices(z, boundary_count)
+    return AnchorBank(z[center_idx], z[boundary_idx], center_idx, boundary_idx)
 
-        n_nodes = h_np.shape[0]
-        n_dense = dense_centroids.shape[0]
-        
-        h_2d = combined_2d[:n_nodes]
-        dense_2d = combined_2d[n_nodes : n_nodes + n_dense]
-        edge_2d = combined_2d[n_nodes + n_dense :]
-        
-        plt.figure(figsize=(12, 10))
-        
-        plt.scatter(h_2d[:, 0], h_2d[:, 1], c='lightsteelblue', s=10, alpha=0.5, label='Manifold Data Points')
-        
-        all_anchors_2d = np.vstack([dense_2d, edge_2d])
-        try:
-            hull = ConvexHull(all_anchors_2d)
-            for simplex in hull.simplices:
-                plt.plot(all_anchors_2d[simplex, 0], all_anchors_2d[simplex, 1], 'k--', alpha=0.3, lw=1)
-            plt.plot([], [], 'k--', alpha=0.3, label='Convex Hull of Anchors') # 仅用于 Legend
-        except:
-            pass 
 
-        plt.scatter(dense_2d[:, 0], dense_2d[:, 1], c='red', marker='*', s=300, 
-                    edgecolors='white', linewidth=1.5, label=f'Dense Centroids (K={k_dense})')
-        
-        plt.scatter(edge_2d[:, 0], edge_2d[:, 1], c='orange', marker='D', s=150, 
-                    edgecolors='black', linewidth=1.5, label=f'Edge Anchors (FPS, K={k_edge})')
+@torch.no_grad()
+def nearest_observed(z: Tensor, query: Tensor, chunk_size: int = 65536) -> tuple[Tensor, Tensor]:
+    query = query.reshape(1, -1)
+    best_distance = torch.tensor(torch.inf, device=z.device)
+    best_index = torch.zeros((), dtype=torch.long, device=z.device)
+    for start in range(0, z.size(0), chunk_size):
+        block = z[start : start + chunk_size]
+        distance = (block - query).square().sum(dim=1)
+        value, local_index = distance.min(dim=0)
+        if value < best_distance:
+            best_distance = value
+            best_index = local_index + start
+    return z[best_index], best_index
 
-        plt.title("Effectiveness Check: Manifold Coverage by Anchors", fontsize=16)
-        plt.legend(loc='best', fontsize=12)
-        plt.grid(True, linestyle=':', alpha=0.6)
-        plt.tight_layout()
-        plt.savefig(f"camouflage_k{k_dense+k_edge}.png", dpi=300, bbox_inches='tight')
 
-    return global_centroids
+@torch.no_grad()
+def target_anchor_set(
+    z: Tensor,
+    edge_index: Tensor,
+    target_index: int,
+    bank: AnchorBank,
+) -> tuple[Tensor, Tensor]:
+    """Paper Eqs. 7-8, including projection of neighbor mean to an observed node."""
+    target = torch.tensor(target_index, device=edge_index.device)
+    row, col = edge_index
+    neighbors = col[row == target]
+    neighbor_mean = z[target_index] if neighbors.numel() == 0 else z[neighbors].mean(dim=0)
+    neighbor_anchor, neighbor_index = nearest_observed(z, neighbor_mean)
+    anchors = torch.cat((bank.global_anchors, z[target_index].unsqueeze(0), neighbor_anchor.unsqueeze(0)), dim=0)
+    indices = torch.cat(
+        (
+            bank.global_indices,
+            torch.tensor([target_index], device=z.device),
+            neighbor_index.reshape(1),
+        )
+    )
+    return anchors, indices
+
+
+def _minmax(values: Tensor) -> Tensor:
+    return (values - values.min()) / (values.max() - values.min()).clamp_min(1e-12)
+
+
+@torch.no_grad()
+def gated_observed_preimage(
+    z: Tensor,
+    target_index: int,
+    refined: Tensor,
+    candidate_indices: Tensor,
+    clean_x: Tensor,
+    edge_index: Tensor,
+    angular_weight: float = 1.0,
+    gate_fraction: float = 0.01,
+    minimum_gate_size: int = 5,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Two-stage preimage: neighborhood-feature contrast, then latent fidelity.
+
+    The gate prevents latent fidelity from collapsing the selection back to the
+    target mode.  The second stage gives the learned refined representation a
+    decisive role instead of adding a numerically dominated soft penalty.
+    """
+    if not 0.0 <= angular_weight <= 1.0:
+        raise ValueError("angular_weight must lie in [0, 1]")
+    if not 0.0 < gate_fraction <= 1.0:
+        raise ValueError("gate_fraction must lie in (0, 1]")
+    if minimum_gate_size < 1:
+        raise ValueError("minimum_gate_size must be positive")
+    candidates = z[candidate_indices]
+    candidate_features = clean_x[candidate_indices]
+    row, col = edge_index
+    neighbors = col[row == target_index]
+    local_feature = (
+        clean_x[target_index] if neighbors.numel() == 0 else clean_x[neighbors].mean(dim=0)
+    )
+    feature_origin = clean_x.mean(dim=0)
+    euclidean = _minmax(torch.norm(candidate_features - local_feature, dim=1))
+    angular = _minmax(
+        1.0
+        - F.cosine_similarity(
+            candidate_features - feature_origin.reshape(1, -1),
+            (local_feature - feature_origin).reshape(1, -1),
+            dim=1,
+        )
+    )
+    contrast = (1.0 - angular_weight) * euclidean + angular_weight * angular
+    gate_size = min(
+        candidate_indices.numel(),
+        max(minimum_gate_size, int(math.ceil(gate_fraction * candidate_indices.numel()))),
+    )
+    gate = torch.topk(contrast, k=gate_size, largest=True, sorted=False).indices
+    fidelity_distance = torch.norm(candidates[gate] - refined.reshape(1, -1), dim=1)
+    local = gate[fidelity_distance.argmin()]
+    source = candidate_indices[local]
+    return clean_x[source], source, contrast[local]

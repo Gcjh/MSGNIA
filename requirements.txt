@@ -1,0 +1,4 @@
+numpy<2
+scipy
+scikit-learn
+torch-geometric==2.6.1

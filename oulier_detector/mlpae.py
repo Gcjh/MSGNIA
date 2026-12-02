@@ -1,110 +1,114 @@
 import torch
-import torch.nn as nn
-import torch.optim as optim
-from tqdm import tqdm
+from torch import nn
+import torch.nn.functional as F
 
-# Define the Autoencoder class
-class Autoencoder(nn.Module):
-    def __init__(self, input_size):
-        super(Autoencoder, self).__init__()
-        # Encoder
+
+class _MLPAutoencoder(nn.Module):
+    def __init__(self, input_dim: int):
+        super().__init__()
+        hidden = max(2, 2 * input_dim // 3)
+        bottleneck = max(1, input_dim // 3)
         self.encoder = nn.Sequential(
-            nn.Linear(input_size, 2 * input_size // 3),
-            nn.ReLU(True),
-            nn.Linear(2 * input_size // 3, input_size // 3),
-            nn.ReLU(True)
+            nn.Linear(input_dim, hidden),
+            nn.ReLU(),
+            nn.Linear(hidden, bottleneck),
+            nn.ReLU(),
         )
-        # Decoder
         self.decoder = nn.Sequential(
-            nn.Linear(input_size // 3, 2 * input_size // 3),
-            nn.ReLU(True),
-            nn.Linear(2 * input_size // 3, input_size),
-            nn.Sigmoid() # Use Sigmoid if the input data is normalized between 0 and 1
+            nn.Linear(bottleneck, hidden),
+            nn.ReLU(),
+            nn.Linear(hidden, input_dim),
+            nn.Sigmoid(),
         )
 
     def forward(self, x):
-        x = self.encoder(x)
-        x = self.decoder(x)
-        return x
+        return self.decoder(self.encoder(x))
 
 
-class MLPAE(nn.Module):
-    def __init__(self, ori_x, trigger, device, epochs):
-        super(MLPAE, self).__init__()
-        self.device = device
-        self.model = Autoencoder(len(ori_x[0])).to(self.device)
-        self.optimizer = optim.Adam(self.model.parameters(), lr=0.001)
-        self.criterion = nn.MSELoss()
+class CleanMLPAE:
+    """Sparse-safe feature-space MLP autoencoder.
+
+    Graph features are commonly row-normalized and extremely sparse.  Plain
+    entrywise MSE therefore has a degenerate near-zero optimum dominated by
+    zero coordinates.  We undo only the per-row scale and balance errors over
+    the observed support and its complement; the support and relative values
+    are unchanged.  The same error is used for fitting and anomaly scoring.
+    """
+
+    feature_only = True
+    variant = "sparse_balanced_v1"
+    preprocessing = "support_preserving_row_max"
+
+    def __init__(
+        self, epochs: int = 100, lr: float = 1e-3, gpu: int = 0,
+        batch_size: int = 8192,
+    ):
         self.epochs = epochs
-        self.ori_x = ori_x
-        self.trigger = trigger
+        self.lr = lr
+        self.batch_size = int(batch_size)
+        self.device = torch.device(
+            f"cuda:{gpu}" if gpu >= 0 and torch.cuda.is_available() else "cpu"
+        )
+        self.model = None
 
-    def fit(self, path):
-        for epoch in tqdm(range(self.epochs)):
-            output = self.model(self.ori_x)
-            loss = self.criterion(output, self.ori_x)
-            # Backward pass and optimization
-            self.optimizer.zero_grad()
-            loss.backward()
-            self.optimizer.step()
-        torch.save(self.state_dict(), path)
-           
-    # def inference(self, input):
-    #     self.model.eval()
-    #     reconstruction_errors = []
-    #     with torch.no_grad():
-    #         for sample in input:
-    #             reconstructed = self.model(sample)
-    #             loss = self.criterion(reconstructed, sample)
-    #             reconstruction_errors.append(loss.item())
-    #     return reconstruction_errors
-    def inference(self, input):
+    @staticmethod
+    def _prepare(x):
+        x = x.float()
+        scale = x.abs().amax(dim=1, keepdim=True).clamp_min(1e-12)
+        return x / scale
+
+    @staticmethod
+    def _reconstruction_error(reconstruction, x):
+        squared = (reconstruction - x).square()
+        observed = x.ne(0)
+        unobserved = ~observed
+        observed_error = (squared * observed).sum(dim=1) / observed.sum(dim=1).clamp_min(1)
+        unobserved_error = (squared * unobserved).sum(dim=1) / unobserved.sum(dim=1).clamp_min(1)
+        observed_weight = observed.any(dim=1).to(squared.dtype)
+        unobserved_weight = unobserved.any(dim=1).to(squared.dtype)
+        return (
+            observed_error * observed_weight + unobserved_error * unobserved_weight
+        ) / (observed_weight + unobserved_weight).clamp_min(1)
+
+    def fit(self, data):
+        source = data.x.detach().cpu().float()
+        self.model = _MLPAutoencoder(source.size(1)).to(self.device)
+        optimizer = torch.optim.Adam(self.model.parameters(), lr=self.lr)
+        for epoch in range(self.epochs):
+            self.model.train()
+            order = torch.randperm(
+                source.size(0),
+                generator=torch.Generator().manual_seed(17_000_003 + epoch),
+            )
+            loss_sum = 0.0
+            seen = 0
+            for start in range(0, source.size(0), self.batch_size):
+                rows = order[start:start + self.batch_size]
+                x = self._prepare(source[rows].to(self.device))
+                optimizer.zero_grad(set_to_none=True)
+                reconstruction = self.model(x)
+                loss = self._reconstruction_error(reconstruction, x).mean()
+                loss.backward()
+                optimizer.step()
+                current = int(x.size(0))
+                loss_sum += float(loss.detach()) * current
+                seen += current
+            epoch_loss = loss_sum / max(1, seen)
+            if epoch == 0 or (epoch + 1) % 25 == 0 or epoch + 1 == self.epochs:
+                print(
+                    f"[OD:mlpae:FIT] epoch={epoch + 1}/{self.epochs} "
+                    f"loss={epoch_loss:.8f}",
+                    flush=True,
+                )
         self.model.eval()
-        reconstruction_errors = []
-        with torch.no_grad():
-            for sample in input:
-                reconstructed = self.model(sample)
-                loss = self.criterion(reconstructed, sample)
-                reconstruction_errors.append(loss)
+        return self
 
-        # Convert the list of tensors to a single tensor
-        reconstruction_errors_tensor = torch.stack(reconstruction_errors)
-        return reconstruction_errors_tensor
-
-
-
-
-
-
-# # Parameters
-# input_size = m # replace 'm' with the number of features in your dataset
-# num_epochs = 50 # number of epochs for training
-# learning_rate = 1e-3
-
-# # Model, Loss Function and Optimizer
-# model = Autoencoder(input_size)
-# criterion = nn.MSELoss()
-# optimizer = optim.Adam(model.parameters(), lr=learning_rate)
-
-# # Sample Dataset (replace this with your actual dataset)
-# # Assuming each row in your dataset is an individual sample
-# dataset = torch.randn(n, m) # replace 'n' and 'm' with your dataset's dimensions
-
-# # Training Loop
-# for epoch in range(num_epochs):
-#     for data in dataset:
-#         # Forward pass
-#         output = model(data)
-#         loss = criterion(output, data)
-
-#         # Backward pass and optimization
-#         optimizer.zero_grad()
-#         loss.backward()
-#         optimizer.step()
-
-#     # Log the progress
-#     if (epoch+1) % 10 == 0:
-#         print(f'Epoch [{epoch+1}/{num_epochs}], Loss: {loss.item():.4f}')
-
-# Evaluate the model
-# You can now use model to reconstruct data and evaluate its performance.
+    @torch.no_grad()
+    def decision_function(self, data):
+        if self.model is None:
+            raise RuntimeError("MLPAE must be fitted before inference")
+        scores = []
+        for start in range(0, data.x.size(0), 1024):
+            x = self._prepare(data.x[start : start + 1024].to(self.device))
+            scores.append(self._reconstruction_error(self.model(x), x).cpu())
+        return torch.cat(scores).numpy()

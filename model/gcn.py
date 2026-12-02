@@ -5,6 +5,7 @@ import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 from torch.nn.modules.module import Module
 from torch_geometric.nn import GCNConv
+from torch.nn import BatchNorm1d
 
 
 class GraphConvolution(Module):
@@ -81,3 +82,30 @@ class GCN(nn.Module):
                 x = F.dropout(x, self.dropout, training=self.training)
         output = self.cls(x, adj)
         return output
+
+
+
+class myGCN(torch.nn.Module):
+    def __init__(self, in_channels, hidden_channels, out_channels, num_layers=2, dropout=0.5, use_norm=False):
+        super(myGCN, self).__init__()
+        self.convs = torch.nn.ModuleList()
+        self.convs.append(GCNConv(in_channels, hidden_channels))
+        for _ in range(num_layers - 2):
+            self.convs.append(GCNConv(hidden_channels, hidden_channels))
+        self.convs.append(GCNConv(hidden_channels, out_channels))
+
+        self.use_norm = use_norm
+        if self.use_norm:
+            self.norms = torch.nn.ModuleList([BatchNorm1d(hidden_channels) for _ in range(num_layers-1)])
+
+        self.dropout = dropout
+
+    def forward(self, x, edge_index, edge_weight=None):
+        for i, conv in enumerate(self.convs[:-1]):
+            x = conv(x, edge_index, edge_weight)
+            if self.use_norm:
+                x = self.norms[i](x)
+            x = F.relu(x)
+            x = F.dropout(x, p=self.dropout, training=self.training)
+        x = self.convs[-1](x, edge_index, edge_weight)
+        return x

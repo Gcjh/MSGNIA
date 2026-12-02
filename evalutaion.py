@@ -1,129 +1,77 @@
+import math
+
 import torch
-from victim.GCN_demo import evaluate
-from oulier_detector.mlpae import MLPAE
-import torch.nn.functional as F
-from model.atkgen import EdgeSelector
-import os
-import numpy as np
+from torch_geometric.data import Data
 
-def OD_defense_target(args, poison_x, ori_x, device, epoch=100):
-    poison_x = poison_x.to(device)
-    AE = MLPAE(poison_x, poison_x[len(ori_x):], device, epoch)
-    save_path = f"./checkpoints/od_defense/{args.dataset}_best_od.pth"
-    if os.path.exists(save_path):
-        state_dict = torch.load(save_path, map_location=torch.device('cpu'))
-        AE.load_state_dict(state_dict)
-        AE.to(device)
-        AE.eval()
-    else :
-        if not os.path.exists("./checkpoints/od_defense"):
-            os.makedirs("./checkpoints/od_defense")
-        AE.fit(save_path)
-    rec_score_ori = AE.inference(poison_x)
-    poison = rec_score_ori[len(ori_x):]
-    # Calculate the threshold for the top 3% largest values in rec_score_ori
-    threshold = rec_score_ori[:len(ori_x)].max()
-    total = poison.shape[0]
-    count = torch.sum(poison > threshold)
-    print(poison.max(), threshold, count / total)
-    return count / total
+from oulier_detector.mlpae import CleanMLPAE
+from utils import seed_setup
 
-#@torch.no_grad()
-def evaluate_attack_success(attacker, camouflage_model, data, target_nodes, global_centroids, device, args, victim='gcn', mode='val'):
-    """
-    评估 ASR (Attack Success Rate)
-    """
-    attacker.eval()
 
-    success_count_a = 0
-    success_count_c = 0
-    total_count = len(target_nodes)
-    scale_factor = 5.0
+def metrics(labels, reference, predictions):
+    correct = reference.eq(labels)
+    return {
+        'mcr': float(predictions.ne(labels).float().mean()),
+        'asr': float((correct & predictions.ne(labels)).sum()) / max(1, int(correct.sum())),
+    }
 
-    h_all, _ = camouflage_model.encode(data.x, data.adj.to_sparse_csr())
 
-    h_target = h_all[target_nodes]
-    local_anchors = attacker.get_local_anchors(h_all, target_nodes, data.edge_index)
-    z_inj, _ = attacker(h_target, global_centroids, local_anchors)
-    x_inj = camouflage_model.decoder(z_inj)
+@torch.no_grad()
+def predict(model, data, targets, features, removed=None, detected=None):
+    predictions = []
+    n = data.num_nodes
+    for position, target in enumerate(targets.tolist()):
+        edge = data.edge_index
+        if removed is not None:
+            keep = torch.ones(n, dtype=torch.bool, device=data.x.device)
+            keep[removed[position]] = False
+            edge = edge[:, keep[edge[0]] & keep[edge[1]]]
+        x = data.x
+        if detected is None or not bool(detected[position]):
+            x = torch.cat((x, features[position:position + 1].to(x.device)), dim=0)
+            extra = torch.tensor([[target, n], [n, target]], device=x.device)
+            edge = torch.cat((edge, extra), dim=1)
+        predictions.append(model(x, edge)[target].argmax().cpu())
+    return torch.stack(predictions)
 
-    if victim == 'gcn':
-        save_path = f"./checkpoints/victim_model/{args.dataset}_best_GCN.pth"
-        from model.gcn import GCN
-        victim_model = GCN(nfeat=data.x.shape[1], nhid=128, nclass=data.y.unique().shape[0]).to(device)
-        state_dict = torch.load(save_path, map_location=torch.device('cpu'))
-        victim_model.load_state_dict(state_dict)
-        victim_model.to(device)
-    victim_model.eval()
-    out_orig = victim_model(data.x, data.edge_index)
-    pred_orig = out_orig.argmax(dim=-1)
-    
-    poison = torch.cat([data.x, x_inj*scale_factor], dim = 0)
-    if mode == 'test':
-        cam = OD_defense_target(args, poison.detach(), data.x, device, epoch=100)
-    asr_set = torch.zeros(data.x.shape[0])
-    csr_set = torch.zeros(data.x.shape[0])
-    count = 0
-    from tqdm import tqdm
-    for t_idx in tqdm(target_nodes, total=len(target_nodes)):
-        t_idx_tensor = torch.tensor([t_idx], device=device)
-        h_target = h_all[t_idx_tensor]
 
-        local_anchors = attacker.get_local_anchors(h_all, t_idx_tensor, data.edge_index)
-        z_inj, _, = attacker(h_target, global_centroids, local_anchors)
-        x_inj = camouflage_model.decoder(z_inj)
-
-        x_inj = x_inj * scale_factor
-        
-        nodes = [t_idx_tensor.item()]
-        neighbors = data.edge_index[1, data.edge_index[0] == t_idx_tensor]
-        nodes.extend(neighbors.tolist())
-        cands = list(set(nodes))
-
-        Edge = EdgeSelector(max_degree=1, num_cands=len(cands), alpha=1, beta=0.5)
-        #adj_probs = Edge(z_inj, t_idx_tensor, data.edge_index, h_all, global_centroids, h_target)
-        #pivot_idx = cands[adj_probs.argmax()]
-        pivot_idx = t_idx_tensor
-
-        new_node_idx = data.num_nodes
-        new_edge = torch.tensor([[new_node_idx, pivot_idx], [pivot_idx, new_node_idx]], device=device)
-
-        x_attacked = torch.cat([data.x, x_inj], dim=0)
-        edge_index_attacked = torch.cat([data.edge_index, new_edge], dim=1)
-
-        '''print(f"DEBUG: Real Data Max={data.x.max().item()}, Mean={data.x.mean().item()}")
-        input()
-        print(f"DEBUG: x_target Max={data.x[t_idx_tensor].max().item():.4f}, Min={data.x[t_idx_tensor].min().item():.4f}, Mean={data.x[t_idx_tensor].mean().item():.4f}")
-        input()
-        print(f"DEBUG: x_inj Max={x_inj.max().item():.4f}, Min={x_inj.min().item():.4f}, Mean={x_inj.mean().item():.4f}")
-        input()
-        if count == 0:
-            print(f"DEBUG: x_inj Max={x_inj.max().item():.4f}, Min={x_inj.min().item():.4f}, Mean={x_inj.mean().item():.4f}")
-            count = 1
-        '''
-
-        out_attacked = victim_model(x_attacked, edge_index_attacked)
-        pred_attacked = out_attacked[t_idx].argmax(dim=-1)
-        if pred_attacked != pred_orig[t_idx]:
-            success_count_a += 1
-
-        if pred_attacked != data.y[t_idx]:
-            success_count_c += 1
-
-        for idx in cands:
-            pred_attacked = out_attacked[idx].argmax(dim=-1)
-            if pred_attacked != pred_orig[idx] and idx in target_nodes:
-                asr_set[idx] = 1
-
-            if pred_attacked != data.y[idx] and idx in target_nodes:
-                csr_set[idx] = 1
-
-    asr = asr_set.sum().item() / total_count
-    mcr = csr_set.sum().item() / total_count
-    if mode == 'test':
-        return asr, mcr, cam
-    return asr, mcr
-
-# target_test_nodes = data.test_mask.nonzero().squeeze()
-# test_asr = evaluate_attack_success(attacker, camouflage_model, victim_model, data, target_test_nodes, device, args)
-# print(f"Final Test ASR: {test_asr * 100:.2f}%")
+def evaluate(model, data, records, args):
+    targets = records['target_nodes'].long().cpu()
+    features = records['features'].float().cpu()
+    if args.eval_max_targets is not None:
+        targets, features = targets[:args.eval_max_targets], features[:args.eval_max_targets]
+    with torch.no_grad():
+        clean = model(data.x, data.edge_index).argmax(1)[targets.to(data.x.device)].cpu()
+    labels = data.y[targets.to(data.x.device)].cpu()
+    predictions = predict(model, data, targets, features)
+    result = {'target_count': targets.numel(), 'clean_mcr': float(clean.ne(labels).float().mean()),
+              'before_od': metrics(labels, clean, predictions)}
+    if args.without_od:
+        return result
+    seed_setup(0)
+    clean_x = data.x.detach().cpu()
+    historical_count = min(features.size(0), max(1, math.ceil(args.contamination * clean_x.size(0))))
+    order = torch.randperm(features.size(0), generator=torch.Generator().manual_seed(0))[:historical_count]
+    reference_x = torch.cat((clean_x, features[order]), dim=0)
+    empty_edges = torch.empty((2, 0), dtype=torch.long)
+    detector = CleanMLPAE(epochs=args.detector_epochs, gpu=-1 if args.no_cuda else args.device_id)
+    detector.fit(Data(x=reference_x, edge_index=empty_edges))
+    reference_scores = torch.as_tensor(detector.decision_function(Data(x=reference_x, edge_index=empty_edges)))
+    generated_scores = torch.as_tensor(detector.decision_function(Data(x=features, edge_index=empty_edges)))
+    count = max(1, math.ceil(args.contamination * (reference_x.size(0) + 1)))
+    detected, removed = [], []
+    for target, score in zip(targets.tolist(), generated_scores):
+        scores = torch.cat((reference_scores.clone(), score.reshape(1)))
+        scores[target] = -torch.inf
+        selected = torch.argsort(scores, descending=True, stable=True)[:count]
+        detected.append(bool(selected.eq(reference_x.size(0)).any()))
+        removed.append(selected[selected < clean_x.size(0)].to(data.x.device))
+    detected = torch.tensor(detected)
+    sanitized_clean = predict(model, data, targets, features, removed, torch.ones_like(detected))
+    defended = predict(model, data, targets, features, removed, detected)
+    result['after_od'] = {
+        **metrics(labels, sanitized_clean, defended),
+        'csr': float((~detected).float().mean()),
+        'defense_clean_mcr': float(sanitized_clean.ne(labels).float().mean()),
+        'historical_node_count': historical_count,
+    }
+    return result

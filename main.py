@@ -1,55 +1,70 @@
-# coding: utf-8
-from argument import parse_args
-from utils import *
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
 import torch
 import torch_geometric.transforms as T
-from torch_geometric.datasets import Planetoid,Reddit2,Flickr
-from camouflage_space import camouflage_train, visualize_manifold_and_centroids
-from anchor_extraction import *
-from attack import target_attack_baseline
+from torch_geometric.datasets import Flickr, Planetoid
 
-import warnings
-warnings.filterwarnings("ignore", message=".*Sparse CSR tensor support.*")
+import attack
+from argument import parse_args
+from evalutaion import evaluate
+from model.victim_models import build_victim
+from utils import global_split, save_largest_connected_graph, seed_setup
+from victim.train import train
+
+
+def load_data(args, device):
+    seed_setup(0)
+    transform = T.NormalizeFeatures()
+    dataset = Flickr(root=f'{args.root}/Flickr', transform=transform) if args.dataset == 'Flickr' else Planetoid(root=args.root, name=args.dataset, transform=transform)
+    data = save_largest_connected_graph(dataset[0].to(device), device)
+    data, _, _, _ = global_split(data, device, 0.1, 0.1, 0.8, 0)
+    return data
+
 
 def main():
     args = parse_args()
-    args.cuda =  not args.no_cuda and torch.cuda.is_available()
-    device = torch.device(('cuda:{}' if torch.cuda.is_available() else 'cpu').format(args.device_id))
-    seed = args.seed
-    seed_setup(seed)
-    print(args)
+    device = torch.device(f'cuda:{args.device_id}' if torch.cuda.is_available() and not args.no_cuda else 'cpu')
+    checkpoint = Path(args.checkpoint_dir) / args.dataset / f'seed_{args.seed}'
+    config = {**attack.DEFAULT_CONFIG, 'vgae_epochs': args.vgae_epochs}
+    if args.config:
+        payload = json.loads(Path(args.config).read_text())
+        config.update(payload.get('current_config', payload))
+    if args.mode == 'test':
+        saved = json.loads((checkpoint / 'args.json').read_text())
+        args.root = saved['root']
+        if args.config:
+            raise ValueError('--config is a training option')
+    data = load_data(args, device)
+    victim_path = checkpoint / f'victim_{args.architecture}.pt'
+    if args.mode == 'train':
+        checkpoint.mkdir(parents=True, exist_ok=True)
+        model = train(data, args.architecture, args.victim_epochs, args.victim_patience)
+        torch.save(model.state_dict(), victim_path)
+        base = dict(vars(args))
+        base.update(attack_epochs=10, attack_lr=5e-4, attack_weight_decay=0.0,
+                    batch_size=16, preimage_gate_fraction=0.01, preimage_minimum_gate_size=5)
+        context = SimpleNamespace(data=data, device=device, dataset=args.dataset, args=SimpleNamespace(**base))
+        targets = data.idx_test
+        if args.eval_max_targets is not None:
+            targets = targets[:args.eval_max_targets]
+        attack.CACHE_ROOT = Path(args.checkpoint_dir) / 'representation_cache'
+        records, history = attack.train_and_generate(context, targets, config, args.seed, args)
+        torch.save(records, checkpoint / 'records.pt')
+        (checkpoint / 'args.json').write_text(json.dumps(vars(args), indent=2))
+        (checkpoint / 'config.json').write_text(json.dumps(config, indent=2))
+        (checkpoint / 'training_history.json').write_text(json.dumps(history, indent=2))
+        print(f'Saved training files to {checkpoint}', flush=True)
+        return
+    model = build_victim(args.architecture, data.x.size(1), 128, int(data.y.max()) + 1).to(device)
+    model.load_state_dict(torch.load(victim_path, map_location=device, weights_only=True))
+    model.eval()
+    records = torch.load(checkpoint / 'records.pt', map_location='cpu', weights_only=True)
+    result = evaluate(model, data, records, args)
+    (checkpoint / f'metrics_{args.architecture}.json').write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
 
-    ### load Dataset
-    transform = T.Compose([T.NormalizeFeatures()])
 
-    data_root = args.root
-    if(args.dataset == 'Flickr'):
-        dataset = Flickr(root=data_root+'Flickr/', transform=transform)
-    elif(args.dataset == 'Reddit2'):
-        dataset = Reddit2(root=data_root+'Reddit2/', transform=transform)
-    else:
-        dataset = Planetoid(root=data_root, name=args.dataset, transform=transform)
-
-    data = dataset[0].to(device)
-    data = save_largest_connected_graph(data, device)
-    data, idx_train, idx_val, idx_test = cluster_subgraph_split(
-        data, device, args.train, args.val, args.test, args.seed)
-
-    camouflage_model = camouflage_train(data, device, args, verbose=True) #### 0.1 train
-
-    base_dir = "./checkpoints/anchors/"
-    if not os.path.exists(base_dir):
-        os.makedirs(base_dir)
-    base_path = f"{args.dataset}_centroids_{seed}_dense_{args.k_dense}_edge_{args.k_edge}_latent_{args.latent_dim}.pt"
-    save_path = os.path.join(base_dir, base_path)
-    if os.path.exists(save_path):
-        global_centroids = torch.load(save_path).to(device)
-    else:
-        global_centroids = get_manifold_anchors(camouflage_model, data, k_dense=args.k_dense, k_edge=args.k_edge, device=device, vis=False)
-        centroids = global_centroids.detach().cpu()
-        torch.save(centroids, save_path)
-    
-    target_attack_baseline(data, device, args, camouflage_model, global_centroids, edge_budge=args.edge_budge, node_budge=args.node_budge)
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
